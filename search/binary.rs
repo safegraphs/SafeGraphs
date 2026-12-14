@@ -48,7 +48,7 @@ impl<Value: nk::Hammings + nk::Hamming, Allocator: AllocatorLike + Clone>
     ///
     /// [`DotScanner::new`]: crate::search::dense::DotScanner::new
     pub fn new(scope: ExecutionScope, alloc: Allocator) -> Result<Self, Error> {
-        let _ = nk::Capabilities::cpu_enabled().configure_thread();
+        let _ = nk::Capabilities::enabled_cpu().configure_thread_cpu();
         Ok(HammingScanner {
             pool: open_pool(scope)?,
             packed: nk::DotsPackedMatrix::empty_in(alloc.clone()),
@@ -110,7 +110,7 @@ where
     ///
     /// [`DotWalker::new`]: crate::search::dense::DotWalker::new
     pub fn new(expansion_factor: usize, alloc: Allocator) -> Result<Self, Error> {
-        let _ = nk::Capabilities::cpu_enabled().configure_thread();
+        let _ = nk::Capabilities::enabled_cpu().configure_thread_cpu();
         Ok(HammingWalker {
             context: TraversalContext::new_in(expansion_factor, alloc)?,
         })
@@ -714,7 +714,7 @@ impl<Value: nk::Jaccards + nk::Jaccard, Allocator: AllocatorLike + Clone>
     ///
     /// [`DotScanner::new`]: crate::search::dense::DotScanner::new
     pub fn new(scope: ExecutionScope, alloc: Allocator) -> Result<Self, Error> {
-        let _ = nk::Capabilities::cpu_enabled().configure_thread();
+        let _ = nk::Capabilities::enabled_cpu().configure_thread_cpu();
         Ok(JaccardScanner {
             pool: open_pool(scope)?,
             packed: nk::DotsPackedMatrix::empty_in(alloc.clone()),
@@ -776,7 +776,7 @@ where
     ///
     /// [`DotWalker::new`]: crate::search::dense::DotWalker::new
     pub fn new(expansion_factor: usize, alloc: Allocator) -> Result<Self, Error> {
-        let _ = nk::Capabilities::cpu_enabled().configure_thread();
+        let _ = nk::Capabilities::enabled_cpu().configure_thread_cpu();
         Ok(JaccardWalker {
             context: TraversalContext::new_in(expansion_factor, alloc)?,
         })

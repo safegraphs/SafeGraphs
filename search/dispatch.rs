@@ -431,7 +431,6 @@ mod tests {
             assert!(ranking(metric).is_some(), "{metric} has no ranking");
             let dtype = match *metric {
                 "hamming" | "jaccard" => "u1x8",
-                "maxsim" => "f32",
                 _ => "f32",
             };
             let scanner = ScannerAny::new(metric, dtype, ExecutionScope::Serial, Global);

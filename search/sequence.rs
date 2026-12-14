@@ -94,12 +94,13 @@ fn levenshtein_distances<Query: AsRef<[u8]>>(
     candidates: sz::StringsView<'_>,
     distances: &mut [usize],
 ) -> Result<(), Error> {
-    let stream = sz::Stream::default(sz::Capabilities::cpu_enabled());
+    let stream = sz::Stream::default(sz::Capabilities::enabled_cpu());
     let mut engine =
         sz::LevenshteinEngine::new(queries, symbol, &stream).map_err(|_| Error::Alloc)?;
-    let stride = candidates.len();
+    let mut span = sz::MatrixSpan::from_slice(distances, [queries.len(), candidates.len()])
+        .map_err(|_| Error::Inconsistent)?;
     stream
-        .scope(|scope| engine.distances(scope, candidates, None, distances, stride))
+        .scope(|scope| engine.distances(scope, candidates, None, &mut span))
         .map_err(|_| Error::Inconsistent)
 }
 

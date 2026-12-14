@@ -117,7 +117,7 @@ impl<Value: nk::Dots + nk::Dot, Allocator: AllocatorLike + Clone> DotScanner<Val
         // NumKong's own workers claim AMX tile state themselves, but the calling
         // thread also participates in a dispatch, so it must claim it too — the
         // packed integer kernels trap without it.
-        let _ = nk::Capabilities::cpu_enabled().configure_thread();
+        let _ = nk::Capabilities::enabled_cpu().configure_thread_cpu();
         Ok(DotScanner {
             pool: open_pool(scope)?,
             packed: nk::DotsPackedMatrix::empty_in(alloc.clone()),
@@ -201,7 +201,7 @@ where
     /// graph at walk time — and no scope: a leaf never executes a batch, its
     /// per-expansion scoring runs inline on whichever thread walks it.
     pub fn new(expansion_factor: usize, alloc: Allocator) -> Result<Self, Error> {
-        let _ = nk::Capabilities::cpu_enabled().configure_thread();
+        let _ = nk::Capabilities::enabled_cpu().configure_thread_cpu();
         Ok(DotWalker {
             context: TraversalContext::new_in(expansion_factor, alloc)?,
         })
@@ -444,7 +444,7 @@ impl<Value: nk::Dots + nk::Euclidean, Allocator: AllocatorLike + Clone>
     /// A scanner over the workers `scope` names, its packed query in `alloc`,
     /// uniform with [`DotScanner::new`].
     pub fn new(scope: ExecutionScope, alloc: Allocator) -> Result<Self, Error> {
-        let _ = nk::Capabilities::cpu_enabled().configure_thread();
+        let _ = nk::Capabilities::enabled_cpu().configure_thread_cpu();
         Ok(EuclideanScanner {
             pool: open_pool(scope)?,
             packed: nk::DotsPackedMatrix::empty_in(alloc.clone()),
@@ -503,7 +503,7 @@ where
     /// A searcher walking with breadth `expansion_factor`, its scratch in
     /// `alloc`, uniform with [`DotWalker::new`].
     pub fn new(expansion_factor: usize, alloc: Allocator) -> Result<Self, Error> {
-        let _ = nk::Capabilities::cpu_enabled().configure_thread();
+        let _ = nk::Capabilities::enabled_cpu().configure_thread_cpu();
         Ok(EuclideanWalker {
             context: TraversalContext::new_in(expansion_factor, alloc)?,
         })
@@ -746,7 +746,7 @@ impl<Value: nk::Dots + nk::Angular, Allocator: AllocatorLike + Clone>
     /// A scanner over the workers `scope` names, its packed query in `alloc`,
     /// uniform with [`DotScanner::new`].
     pub fn new(scope: ExecutionScope, alloc: Allocator) -> Result<Self, Error> {
-        let _ = nk::Capabilities::cpu_enabled().configure_thread();
+        let _ = nk::Capabilities::enabled_cpu().configure_thread_cpu();
         Ok(AngularScanner {
             pool: open_pool(scope)?,
             packed: nk::DotsPackedMatrix::empty_in(alloc.clone()),
@@ -805,7 +805,7 @@ where
     /// A searcher walking with breadth `expansion_factor`, its scratch in
     /// `alloc`, uniform with [`DotWalker::new`].
     pub fn new(expansion_factor: usize, alloc: Allocator) -> Result<Self, Error> {
-        let _ = nk::Capabilities::cpu_enabled().configure_thread();
+        let _ = nk::Capabilities::enabled_cpu().configure_thread_cpu();
         Ok(AngularWalker {
             context: TraversalContext::new_in(expansion_factor, alloc)?,
         })

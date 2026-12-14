@@ -62,7 +62,7 @@ Module.symvers
 Mkfile.old
 dkms.conf
 
-# Rust build artifacts (Cargo.lock is committed, matching the sibling crates)
+# Rust build artifacts (Cargo.lock is committed and records the pinned sibling revs)
 target/
 debug/
 

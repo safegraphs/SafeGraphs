@@ -161,7 +161,7 @@ where
     ///
     /// [`DotScanner::new`]: crate::search::dense::DotScanner::new
     pub fn new(scope: ExecutionScope, alloc: Allocator) -> Result<Self, Error> {
-        let _ = nk::Capabilities::cpu_enabled().configure_thread();
+        let _ = nk::Capabilities::enabled_cpu().configure_thread_cpu();
         Ok(MaxSimScanner {
             pool: open_pool(scope)?,
             packed_queries: Vec::new(),
@@ -365,7 +365,7 @@ where
     ///
     /// [`DotWalker::new`]: crate::search::dense::DotWalker::new
     pub fn new(expansion_factor: usize, alloc: Allocator) -> Result<Self, Error> {
-        let _ = nk::Capabilities::cpu_enabled().configure_thread();
+        let _ = nk::Capabilities::enabled_cpu().configure_thread_cpu();
         Ok(MaxSimWalker {
             context: TraversalContext::new_in(expansion_factor, alloc.clone())?,
             packed_query: nk::MaxSimPackedMatrix::empty_in(alloc.clone()),
