@@ -29,7 +29,9 @@ use super::geospatial::{
 };
 use super::maxsim::{MaxSimScannerAny, MaxSimSearcherAny};
 use super::sequence::{SequenceScanner, SequenceSearcher};
-use super::shapes::{ChamferDistance, HausdorffDistance, ShapeScannerAny, ShapeSearcherAny};
+use super::shapes::{
+    ChamferDistance, HausdorffDistance, RmsdDistance, ShapeScannerAny, ShapeSearcherAny,
+};
 use super::{ExecutionScope, Matrix, Ranking};
 use crate::{Error, GraphTable};
 use allocator_api2::alloc::Allocator as TableAllocatorLike;
@@ -41,7 +43,7 @@ use stringzilla as sz;
 /// them. A CLI prints this for `--help`; a producer writing `__metadata__.metric`
 /// picks from it. The strings are format contract — NumKong's kernel names keep
 /// their underscores, and the sequence metrics the hyphens of the algorithms
-/// they name. The last ten have no kernel here and are refused by name.
+/// they name. The last nine have no kernel here and are refused by name.
 pub const METRICS: &[&str] = &[
     "dot",
     "euclidean",
@@ -73,8 +75,7 @@ pub const METRICS: &[&str] = &[
 fn is_unscored(metric: &str) -> bool {
     matches!(
         metric,
-        "rmsd"
-            | "kabsch"
+        "kabsch"
             | "umeyama"
             | "vdot"
             | "bilinear"
@@ -92,7 +93,7 @@ fn is_unscored(metric: &str) -> bool {
 pub fn is_ragged(metric: &str) -> bool {
     matches!(
         metric,
-        "maxsim" | "chamfer" | "hausdorff" | "levenshtein" | "levenshtein-utf8"
+        "maxsim" | "chamfer" | "hausdorff" | "rmsd" | "levenshtein" | "levenshtein-utf8"
     )
 }
 
@@ -148,6 +149,7 @@ pub enum ScannerAny<Allocator: AllocatorLike = Global> {
     Vincenty(VincentyScannerAny<Allocator>),
     Chamfer(ShapeScannerAny<ChamferDistance, Allocator>),
     Hausdorff(ShapeScannerAny<HausdorffDistance, Allocator>),
+    Rmsd(ShapeScannerAny<RmsdDistance, Allocator>),
     MaxSim(MaxSimScannerAny<Allocator>),
     Levenshtein(SequenceScanner<Allocator>),
     LevenshteinUtf8(SequenceScanner<Allocator>),
@@ -179,6 +181,7 @@ impl<Allocator: AllocatorLike + Clone + Send + Sync> ScannerAny<Allocator> {
             "vincenty" => ScannerAny::Vincenty(VincentyScannerAny::new(dtype, scope, alloc)?),
             "chamfer" => ScannerAny::Chamfer(ShapeScannerAny::new(dtype, scope, alloc)?),
             "hausdorff" => ScannerAny::Hausdorff(ShapeScannerAny::new(dtype, scope, alloc)?),
+            "rmsd" => ScannerAny::Rmsd(ShapeScannerAny::new(dtype, scope, alloc)?),
             "maxsim" => ScannerAny::MaxSim(MaxSimScannerAny::new(dtype, scope, alloc)?),
             "levenshtein" => ScannerAny::Levenshtein(SequenceScanner::new(
                 sz::LevenshteinSymbol::Bytes,
@@ -208,6 +211,7 @@ impl<Allocator: AllocatorLike + Clone + Send + Sync> ScannerAny<Allocator> {
             ScannerAny::Vincenty(_) => "vincenty",
             ScannerAny::Chamfer(_) => "chamfer",
             ScannerAny::Hausdorff(_) => "hausdorff",
+            ScannerAny::Rmsd(_) => "rmsd",
             ScannerAny::MaxSim(_) => "maxsim",
             ScannerAny::Levenshtein(_) => "levenshtein",
             ScannerAny::LevenshteinUtf8(_) => "levenshtein-utf8",
@@ -239,6 +243,10 @@ impl<Allocator: AllocatorLike + Clone + Send + Sync> ScannerAny<Allocator> {
                 any.scan(query_bytes, offsets, table, matches, distances, counts)
             }
             ScannerAny::Hausdorff(any) => {
+                let offsets = require_offsets(query_offsets)?;
+                any.scan(query_bytes, offsets, table, matches, distances, counts)
+            }
+            ScannerAny::Rmsd(any) => {
                 let offsets = require_offsets(query_offsets)?;
                 any.scan(query_bytes, offsets, table, matches, distances, counts)
             }
@@ -279,6 +287,7 @@ pub enum SearcherAny<Allocator: AllocatorLike = Global> {
     Vincenty(VincentySearcherAny<Allocator>),
     Chamfer(ShapeSearcherAny<ChamferDistance, Allocator>),
     Hausdorff(ShapeSearcherAny<HausdorffDistance, Allocator>),
+    Rmsd(ShapeSearcherAny<RmsdDistance, Allocator>),
     MaxSim(MaxSimSearcherAny<Allocator>),
     Levenshtein(SequenceSearcher<Allocator>),
     LevenshteinUtf8(SequenceSearcher<Allocator>),
@@ -344,6 +353,12 @@ impl<Allocator: AllocatorLike + Clone + Send + Sync> SearcherAny<Allocator> {
                 scope,
                 alloc,
             )?),
+            "rmsd" => SearcherAny::Rmsd(ShapeSearcherAny::new(
+                dtype,
+                expansion_factor,
+                scope,
+                alloc,
+            )?),
             "maxsim" => SearcherAny::MaxSim(MaxSimSearcherAny::new(
                 dtype,
                 expansion_factor,
@@ -396,6 +411,10 @@ impl<Allocator: AllocatorLike + Clone + Send + Sync> SearcherAny<Allocator> {
                 any.search(query_bytes, offsets, table, matches, distances, counts)
             }
             SearcherAny::Hausdorff(any) => {
+                let offsets = require_offsets(query_offsets)?;
+                any.search(query_bytes, offsets, table, matches, distances, counts)
+            }
+            SearcherAny::Rmsd(any) => {
                 let offsets = require_offsets(query_offsets)?;
                 any.search(query_bytes, offsets, table, matches, distances, counts)
             }

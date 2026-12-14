@@ -25,10 +25,12 @@ use crate::{Error, IndexLike};
 /// that crosses the API. Every functor's one constructor takes one of these;
 /// no pool, topology, scheduler, or device handle appears in any signature.
 ///
-/// Every family opens the scope as a ForkUnion thread pool, and that conversion
-/// is the only place an executor type appears. A family whose kernels are
-/// CPU-only answers [`GPU`](ExecutionScope::GPU) with [`Error::WrongType`] at
-/// construction rather than pretending.
+/// Every family opens a CPU scope as a ForkUnion thread pool, the shapes and
+/// sequence scanners open a GPU scope as their backend's stream on the vendor it
+/// names, and that conversion is the only place an executor type appears. Every
+/// other functor answers [`CUDA`](ExecutionScope::CUDA),
+/// [`ROCm`](ExecutionScope::ROCm), and [`Metal`](ExecutionScope::Metal) with
+/// [`Error::WrongType`] at construction rather than pretending.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExecutionScope {
     /// The caller's thread alone — the nil state. Nothing is spawned, and the
@@ -37,10 +39,14 @@ pub enum ExecutionScope {
     /// CPU threads, the caller included; zero means every logical core the
     /// machine reports.
     CPUs(usize),
-    /// One GPU, by zero-based device index. Fanning across several GPUs is not
-    /// a functor's business: build one functor per device and shard tables
-    /// across them.
-    GPU(usize),
+    /// One NVIDIA GPU through CUDA, by zero-based device index. Fanning across
+    /// several GPUs is not a functor's business: build one functor per device
+    /// and shard tables across them.
+    CUDA(usize),
+    /// One AMD GPU through ROCm, by zero-based device index, as with `CUDA`.
+    ROCm(usize),
+    /// One Apple GPU through Metal, by zero-based device index, as with `CUDA`.
+    Metal(usize),
 }
 
 /// Which end of a score axis wins: `Nearest` for a distance, where smaller is

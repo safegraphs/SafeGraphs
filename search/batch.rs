@@ -149,7 +149,9 @@ pub(crate) fn open_pool(scope: ExecutionScope) -> Result<fu::ThreadPool, Error> 
             .map_err(|_| Error::Alloc)?
             .max(1),
         ExecutionScope::CPUs(cpus) => cpus,
-        ExecutionScope::GPU(_) => return Err(Error::WrongType),
+        ExecutionScope::CUDA(_) | ExecutionScope::ROCm(_) | ExecutionScope::Metal(_) => {
+            return Err(Error::WrongType)
+        }
     };
     fu::ThreadPool::spawn(&topology, threads).map_err(|_| Error::Alloc)
 }

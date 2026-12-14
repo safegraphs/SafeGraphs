@@ -10,12 +10,13 @@
 //! arm per metric name.
 //!
 //! A StringZilla engine prepares a batch of queries once and scores any number of
-//! candidate batches against it, on one CPU thread. So this family opens its
-//! [`ExecutionScope`] as a ForkUnion pool, like the NumKong families: the scan
+//! candidate batches against it, on one CPU thread or one GPU. So this family opens
+//! a CPU [`ExecutionScope`] as a ForkUnion pool, like the NumKong families: the scan
 //! fans node chunks across it, each task preparing its own engine over the
-//! queries, and the walk fans whole queries, one walker per thread. A GPU scope is
-//! refused, since a device engine reads only memory its device reaches, and a
-//! mapped file is not that.
+//! queries, and the walk fans whole queries, one walker per thread. A GPU scope
+//! scans on a StringZilla stream instead, and since a device engine reads only
+//! memory its device reaches, and a mapped file is not that, the scan first
+//! gathers the value tape into unified memory. Walks stay on CPU threads.
 
 use super::batch::{batch_scan, batch_search, build_workers, open_pool, Workers};
 use super::{
@@ -108,11 +109,36 @@ fn levenshtein_distances<Query: AsRef<[u8]>>(
 
 // region: Scanner
 
-/// The batch half of the sequence metric: owns a thread pool, one query-major
-/// distance block per pool thread, and the reusable node-major score tile.
+/// What a sequence scan runs on: CPU threads, or one GPU's stream.
+enum SequenceExecutor {
+    Pool(fu::ThreadPool),
+    Stream(sz::Stream),
+}
+
+/// Open `scope` as a ForkUnion pool, or a GPU scope as a StringZilla stream on
+/// that device of the vendor it names.
+fn open_executor(scope: ExecutionScope) -> Result<SequenceExecutor, Error> {
+    let stream = match scope {
+        ExecutionScope::CUDA(device) => sz::Capabilities::enabled_cuda(device)
+            .and_then(|capabilities| sz::Stream::new(capabilities, device)),
+        ExecutionScope::ROCm(device) => sz::Capabilities::enabled_rocm(device)
+            .and_then(|capabilities| sz::Stream::new(capabilities, device)),
+        ExecutionScope::Metal(device) => sz::Capabilities::enabled_metal(device)
+            .and_then(|capabilities| sz::Stream::new(capabilities, device)),
+        ExecutionScope::Serial | ExecutionScope::CPUs(_) => {
+            return open_pool(scope).map(SequenceExecutor::Pool)
+        }
+    };
+    stream
+        .map(SequenceExecutor::Stream)
+        .map_err(|_| Error::WrongType)
+}
+
+/// The batch half of the sequence metric: owns a thread pool or a GPU stream, one
+/// query-major distance block per pool thread, and the reusable node-major score tile.
 pub struct SequenceScanner<Allocator: AllocatorLike = Global> {
     symbol: sz::LevenshteinSymbol,
-    pool: fu::ThreadPool,
+    executor: SequenceExecutor,
     workers: Vec<Vec<usize, Allocator>>,
     tile: Matrix<usize, Allocator>,
     alloc: Allocator,
@@ -130,7 +156,7 @@ impl<Allocator: AllocatorLike + Clone + Send + Sync> SequenceScanner<Allocator> 
     ) -> Result<Self, Error> {
         Ok(SequenceScanner {
             symbol,
-            pool: open_pool(scope)?,
+            executor: open_executor(scope)?,
             workers: Vec::new(),
             tile: Matrix::empty_in(alloc.clone()),
             alloc,
@@ -188,7 +214,13 @@ impl<Allocator: AllocatorLike + Clone + Send + Sync> ScannerLike<SequenceMetric>
             .map_err(|_| Error::Alloc)?;
         prepared.extend(queries.iter());
 
-        let threads = self.pool.threads_count();
+        let pool = match &mut self.executor {
+            SequenceExecutor::Pool(pool) => pool,
+            SequenceExecutor::Stream(stream) => {
+                return scan_on_stream(stream, &prepared, self.symbol, table, scores.as_mut_slice())
+            }
+        };
+        let threads = pool.threads_count();
         while self.workers.len() < threads {
             self.workers.push(Vec::new_in(self.alloc.clone()));
         }
@@ -211,7 +243,7 @@ impl<Allocator: AllocatorLike + Clone + Send + Sync> ScannerLike<SequenceMetric>
         let failure = OnceLock::new();
 
         fu::fold_with_scratch(
-            &mut self.pool,
+            pool,
             fu::ParallelSliceMut::new(&mut row_chunks),
             fu::DynamicScheduler,
             self.workers.as_mut_slice(),
@@ -252,12 +284,51 @@ fn scan_node_chunk(
         .map_err(|_| Error::Alloc)?;
     block.resize(query_count * nodes, 0);
     levenshtein_distances(queries, symbol, candidates, block)?;
+    transpose_block(block, query_count, nodes, rows);
+    Ok(())
+}
+
+/// Every node against every query on one GPU. The engine reads only memory its
+/// device reaches, so the mapped value tape is gathered into unified memory, and
+/// the query-major block the engine fills there is transposed into the tile.
+fn scan_on_stream(
+    stream: &sz::Stream,
+    queries: &[&[u8]],
+    symbol: sz::LevenshteinSymbol,
+    table: GraphTableView<'_>,
+    rows: &mut [usize],
+) -> Result<(), Error> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let (query_count, nodes) = (queries.len(), table.len());
+    let unified = sz::UnifiedAllocator::new(stream);
+    let cpu = sz::Stream::default(sz::Capabilities::enabled_cpu());
+    let candidates = sz::Strings::copy_in(value_strings(table, 0, nodes)?, unified, &cpu)
+        .map_err(|_| Error::Alloc)?;
+    let mut engine =
+        sz::LevenshteinEngine::new(queries, symbol, stream).map_err(|_| Error::Alloc)?;
+    let mut block = Vec::new_in(unified);
+    block
+        .try_reserve_exact(query_count * nodes)
+        .map_err(|_| Error::Alloc)?;
+    block.resize(query_count * nodes, 0);
+    let mut span = sz::MatrixSpan::from_slice(&mut block, [query_count, nodes])
+        .map_err(|_| Error::Inconsistent)?;
+    stream
+        .scope(|scope| engine.distances(scope, candidates.view(), None, &mut span))
+        .map_err(|_| Error::Inconsistent)?;
+    transpose_block(&block, query_count, nodes, rows);
+    Ok(())
+}
+
+/// Transpose the query-major `block` of `nodes` columns into the node-major `rows`.
+fn transpose_block(block: &[usize], query_count: usize, nodes: usize, rows: &mut [usize]) {
     for (node, row) in rows.chunks_mut(query_count).enumerate() {
         for (query, cell) in row.iter_mut().enumerate() {
             *cell = block[query * nodes + node];
         }
     }
-    Ok(())
 }
 
 // endregion: Scanner
@@ -686,6 +757,64 @@ mod tests {
             .unwrap();
         assert_eq!(matches.row(0).unwrap(), &[0]);
         assert_scores_close(distances.row(0).unwrap(), &[1.0]);
+    }
+
+    /// A GPU scan gathers the mapped tape into unified memory and must count exactly
+    /// what the CPU scan counts, in bytes and in runes, on each vendor's GPU,
+    /// skipping a vendor with no device present.
+    #[test]
+    fn gpu_scan_agrees_with_cpu() {
+        let table = crate::GraphTable::build(&Greetings, None).unwrap();
+        let queries = ["héllo".as_bytes(), b"world", b"h\xFFllo"];
+        let vendors = [
+            (
+                sz::Capabilities::count_devices_cuda as fn() -> Result<usize, sz::Status>,
+                ExecutionScope::CUDA(0),
+            ),
+            (
+                sz::Capabilities::count_devices_rocm,
+                ExecutionScope::ROCm(0),
+            ),
+            (
+                sz::Capabilities::count_devices_metal,
+                ExecutionScope::Metal(0),
+            ),
+        ];
+        let symbols = [sz::LevenshteinSymbol::Bytes, sz::LevenshteinSymbol::Runes];
+        for (count_devices, scope) in vendors {
+            if count_devices().unwrap_or(0) == 0 {
+                continue;
+            }
+            for symbol in symbols {
+                let (mut expected, mut expected_distances, mut expected_counts) = outputs(3, 3);
+                SequenceScanner::new(symbol, ExecutionScope::Serial, Global)
+                    .unwrap()
+                    .scan(
+                        sz::StringsView::from_slices(&queries),
+                        &table,
+                        &mut expected,
+                        &mut expected_distances,
+                        &mut expected_counts,
+                    )
+                    .unwrap();
+                let (mut found, mut found_distances, mut found_counts) = outputs(3, 3);
+                SequenceScanner::new(symbol, scope, Global)
+                    .unwrap()
+                    .scan(
+                        sz::StringsView::from_slices(&queries),
+                        &table,
+                        &mut found,
+                        &mut found_distances,
+                        &mut found_counts,
+                    )
+                    .unwrap();
+                assert_eq!(found_counts, expected_counts);
+                for query in 0..queries.len() {
+                    assert_eq!(found.row(query), expected.row(query));
+                    assert_eq!(found_distances.row(query), expected_distances.row(query));
+                }
+            }
+        }
     }
 
     /// A one-node graph whose value column the caller shapes, for the two ways a

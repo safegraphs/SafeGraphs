@@ -247,13 +247,20 @@ fn merge(
     merged
 }
 
+/// How a query reaches its top-k: scoring every node, or walking the graph.
+#[derive(Clone, Copy)]
+enum Traversal {
+    Scan,
+    Walk,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_query(
     index: &str,
     query: &QueryArguments,
     metric_override: Option<&str>,
     run: &RunArguments,
-    walk: bool,
+    traversal: Traversal,
     expansion: usize,
 ) -> Result<String, String> {
     let format = Format::parse(&run.format)
@@ -290,33 +297,36 @@ fn run_query(
             Matrix::<f64>::new(parsed.count(), run.k).map_err(|error| error.to_string())?;
         let mut counts = vec![0u64; parsed.count()];
         let offsets = parsed.offsets();
-        if walk {
-            let mut searcher =
-                SearcherAny::new(metric, &dtype, expansion, scope, std::alloc::System)
+        match traversal {
+            Traversal::Walk => {
+                let mut searcher =
+                    SearcherAny::new(metric, &dtype, expansion, scope, std::alloc::System)
+                        .map_err(|error| error.to_string())?;
+                searcher
+                    .search(
+                        parsed.bytes(),
+                        offsets,
+                        table,
+                        &mut matches,
+                        &mut distances,
+                        &mut counts,
+                    )
                     .map_err(|error| error.to_string())?;
-            searcher
-                .search(
-                    parsed.bytes(),
-                    offsets,
-                    table,
-                    &mut matches,
-                    &mut distances,
-                    &mut counts,
-                )
-                .map_err(|error| error.to_string())?;
-        } else {
-            let mut scanner = ScannerAny::new(metric, &dtype, scope, std::alloc::System)
-                .map_err(|error| error.to_string())?;
-            scanner
-                .scan(
-                    parsed.bytes(),
-                    offsets,
-                    table,
-                    &mut matches,
-                    &mut distances,
-                    &mut counts,
-                )
-                .map_err(|error| error.to_string())?;
+            }
+            Traversal::Scan => {
+                let mut scanner = ScannerAny::new(metric, &dtype, scope, std::alloc::System)
+                    .map_err(|error| error.to_string())?;
+                scanner
+                    .scan(
+                        parsed.bytes(),
+                        offsets,
+                        table,
+                        &mut matches,
+                        &mut distances,
+                        &mut counts,
+                    )
+                    .map_err(|error| error.to_string())?;
+            }
         }
         per_shard.push(ShardResults {
             shard,
@@ -350,7 +360,7 @@ fn main() -> ExitCode {
             query,
             metric,
             run,
-        } => run_query(index, query, metric.as_deref(), run, false, 0),
+        } => run_query(index, query, metric.as_deref(), run, Traversal::Scan, 0),
         Command::Search {
             index,
             query,
@@ -366,7 +376,14 @@ fn main() -> ExitCode {
                         .to_string(),
                 )
             } else {
-                run_query(index, query, metric.as_deref(), run, true, *expansion)
+                run_query(
+                    index,
+                    query,
+                    metric.as_deref(),
+                    run,
+                    Traversal::Walk,
+                    *expansion,
+                )
             }
         }
     };

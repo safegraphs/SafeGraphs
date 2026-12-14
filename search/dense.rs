@@ -112,7 +112,7 @@ impl<Value: nk::Dots + nk::Dot, Allocator: AllocatorLike + Clone> DotScanner<Val
     /// A scanner over the workers `scope` names, the caller included, on a pool
     /// it builds and owns, its packed query in `alloc` — NumKong takes the
     /// standard `Allocator` this module does, so no adapter appears here.
-    /// NumKong is CPU-only, so a GPU scope is refused.
+    /// It scans on CPU threads, so a GPU scope is refused.
     pub fn new(scope: ExecutionScope, alloc: Allocator) -> Result<Self, Error> {
         // NumKong's own workers claim AMX tile state themselves, but the calling
         // thread also participates in a dispatch, so it must claim it too — the

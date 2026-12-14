@@ -183,7 +183,7 @@ where
     Allocator: AllocatorLike + Clone,
 {
     /// A scanner over the workers `scope` names, its scratch in `alloc`,
-    /// uniform with [`DotScanner::new`]. NumKong is CPU-only here, so a GPU
+    /// uniform with [`DotScanner::new`]. It scans on CPU threads, so a GPU
     /// scope is refused.
     ///
     /// [`DotScanner::new`]: crate::search::dense::DotScanner::new

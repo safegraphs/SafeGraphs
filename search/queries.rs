@@ -216,7 +216,7 @@ pub fn parse(text: &[u8], metric: &str, dtype: &str, shape: Shape) -> Result<Que
     // Every other metric is numeric. MaxSim's and the shapes' rows are ragged, so
     // their prefix sums count tokens and scalars, the units each column's own
     // offsets count; every other shape must match the column's width exactly.
-    let ragged = matches!(metric, "maxsim" | "chamfer" | "hausdorff");
+    let ragged = matches!(metric, "maxsim" | "chamfer" | "hausdorff" | "rmsd");
     let mut bytes = Vec::new();
     let mut offsets = vec![0u64];
     let mut elements = 0u64;

@@ -5,22 +5,25 @@
 //! logical [`Shape`] is `Matrix(0, 3)`, a ragged point axis whose prefix sum counts
 //! scalars, three per point, exactly what USearch writes; a fixed `Matrix(points, 3)`
 //! column reads the same way, each cloud ending at its first point whose first
-//! coordinate is a signaling NaN. A query is another cloud of any size, and no point
-//! correspondence is assumed between the two.
+//! coordinate is a signaling NaN. A query is another cloud of any size, and only RMSD
+//! assumes a point correspondence between the two.
 //!
-//! Two distances share one generic body through the [`ShapeDistanceLike`] seam:
+//! Three distances share one generic body through the [`ShapeDistanceLike`] seam:
 //!
 //! - [`ChamferDistance`] — the mean nearest-partner distance both ways, halved.
 //! - [`HausdorffDistance`] — the worst nearest-partner distance either way.
+//! - [`RmsdDistance`] — the root mean square deviation of matched points after the
+//!   best rotation, between clouds of equal size.
 //!
-//! Both are invariant to rotation, reflection, and translation, and smaller is better,
-//! so the family ranks nearest-first like Euclidean and Geospatial. Distances are `f32`
-//! for `f16` clouds and `f64` for `f32` ones.
+//! All three are invariant to rotation and translation, Chamfer and Hausdorff to
+//! reflection as well, and smaller is better, so the family ranks nearest-first like
+//! Euclidean and Geospatial. Distances are `f32` for `f16` clouds and `f64` for `f32` ones.
 //!
 //! Packing a cloud, centering it and rotating it onto its principal axes, is the
 //! expensive step. So a scan packs every query once and the node clouds one tile at a
 //! time, scoring the tile's nodes as rows against the queries as columns, which is the
 //! node-major score tile itself. A walk packs its query once and each hop's neighbors.
+//! On a GPU the scan packs into unified memory and scores on the device's stream.
 
 use super::batch::{batch_scan, batch_search, build_workers, open_pool, Workers};
 use super::{
@@ -66,12 +69,27 @@ pub trait ShapeDistanceLike: 'static {
         Scalar: nk::Shapes + Sync,
         RowsAllocator: AllocatorLike,
         ColumnsAllocator: AllocatorLike;
+
+    /// [`distances`](ShapeDistanceLike::distances) queued on `stream`, with the packs
+    /// and `results` in memory its device reaches.
+    fn distances_on<Scalar, RowsAllocator, ColumnsAllocator>(
+        rows: &nk::ShapesPackedMatrix<Scalar, RowsAllocator>,
+        columns: &nk::ShapesPackedMatrix<Scalar, ColumnsAllocator>,
+        results: &mut [Scalar::Distance],
+        stream: &nk::Stream,
+    ) -> Result<(), Error>
+    where
+        Scalar: nk::Shapes,
+        RowsAllocator: AllocatorLike,
+        ColumnsAllocator: AllocatorLike;
 }
 
 /// Chamfer: the mean nearest-partner distance both ways, halved.
 pub struct ChamferDistance;
 /// Hausdorff: the worst nearest-partner distance either way.
 pub struct HausdorffDistance;
+/// RMSD: the root mean square deviation of matched points after the best rotation.
+pub struct RmsdDistance;
 
 impl ShapeDistanceLike for ChamferDistance {
     fn distances<Scalar, RowsAllocator, ColumnsAllocator>(
@@ -100,6 +118,43 @@ impl ShapeDistanceLike for ChamferDistance {
         ColumnsAllocator: AllocatorLike,
     {
         rows.chamfers_parallel(columns, results, None, Scalar::UNBOUNDED, pool)
+            .map_err(|_| Error::Inconsistent)
+    }
+
+    fn distances_on<Scalar, RowsAllocator, ColumnsAllocator>(
+        rows: &nk::ShapesPackedMatrix<Scalar, RowsAllocator>,
+        columns: &nk::ShapesPackedMatrix<Scalar, ColumnsAllocator>,
+        results: &mut [Scalar::Distance],
+        stream: &nk::Stream,
+    ) -> Result<(), Error>
+    where
+        Scalar: nk::Shapes,
+        RowsAllocator: AllocatorLike,
+        ColumnsAllocator: AllocatorLike,
+    {
+        let workspace_bytes = Scalar::chamfers_packed_workspace(
+            largest_cloud(rows)?,
+            largest_cloud(columns)?,
+            stream,
+        )
+        .map_err(|_| Error::Inconsistent)?
+        .fastest_bytes;
+        let mut workspace = Vec::new_in(nk::UnifiedAllocator::new(stream));
+        workspace
+            .try_reserve_exact(workspace_bytes)
+            .map_err(|_| Error::Alloc)?;
+        workspace.resize(workspace_bytes, 0u8);
+        stream
+            .scope(|scope| {
+                rows.chamfers_on(
+                    scope,
+                    columns,
+                    results,
+                    None,
+                    Scalar::UNBOUNDED,
+                    &mut workspace,
+                )
+            })
             .map_err(|_| Error::Inconsistent)
     }
 }
@@ -133,6 +188,79 @@ impl ShapeDistanceLike for HausdorffDistance {
         rows.hausdorffs_parallel(columns, results, None, Scalar::UNBOUNDED, pool)
             .map_err(|_| Error::Inconsistent)
     }
+
+    fn distances_on<Scalar, RowsAllocator, ColumnsAllocator>(
+        rows: &nk::ShapesPackedMatrix<Scalar, RowsAllocator>,
+        columns: &nk::ShapesPackedMatrix<Scalar, ColumnsAllocator>,
+        results: &mut [Scalar::Distance],
+        stream: &nk::Stream,
+    ) -> Result<(), Error>
+    where
+        Scalar: nk::Shapes,
+        RowsAllocator: AllocatorLike,
+        ColumnsAllocator: AllocatorLike,
+    {
+        stream
+            .scope(|scope| rows.hausdorffs_on(scope, columns, results, None, Scalar::UNBOUNDED))
+            .map_err(|_| Error::Inconsistent)
+    }
+}
+
+impl ShapeDistanceLike for RmsdDistance {
+    fn distances<Scalar, RowsAllocator, ColumnsAllocator>(
+        rows: &nk::ShapesPackedMatrix<Scalar, RowsAllocator>,
+        columns: &nk::ShapesPackedMatrix<Scalar, ColumnsAllocator>,
+        results: &mut [Scalar::Distance],
+    ) -> Result<(), Error>
+    where
+        Scalar: nk::Shapes,
+        RowsAllocator: AllocatorLike,
+        ColumnsAllocator: AllocatorLike,
+    {
+        rows.rmsds(columns, results)
+            .map_err(|_| Error::Inconsistent)
+    }
+
+    fn distances_parallel<Scalar, RowsAllocator, ColumnsAllocator>(
+        rows: &nk::ShapesPackedMatrix<Scalar, RowsAllocator>,
+        columns: &nk::ShapesPackedMatrix<Scalar, ColumnsAllocator>,
+        results: &mut [Scalar::Distance],
+        pool: &mut fu::ThreadPool,
+    ) -> Result<(), Error>
+    where
+        Scalar: nk::Shapes + Sync,
+        RowsAllocator: AllocatorLike,
+        ColumnsAllocator: AllocatorLike,
+    {
+        rows.rmsds_parallel(columns, results, pool)
+            .map_err(|_| Error::Inconsistent)
+    }
+
+    fn distances_on<Scalar, RowsAllocator, ColumnsAllocator>(
+        rows: &nk::ShapesPackedMatrix<Scalar, RowsAllocator>,
+        columns: &nk::ShapesPackedMatrix<Scalar, ColumnsAllocator>,
+        results: &mut [Scalar::Distance],
+        stream: &nk::Stream,
+    ) -> Result<(), Error>
+    where
+        Scalar: nk::Shapes,
+        RowsAllocator: AllocatorLike,
+        ColumnsAllocator: AllocatorLike,
+    {
+        stream
+            .scope(|scope| rows.rmsds_on(scope, columns, results))
+            .map_err(|_| Error::Inconsistent)
+    }
+}
+
+/// The most points any cloud of `packs` holds, which sizes a Chamfer workspace.
+fn largest_cloud<Scalar: nk::Shapes, Allocator: AllocatorLike>(
+    packs: &nk::ShapesPackedMatrix<Scalar, Allocator>,
+) -> Result<usize, Error> {
+    (0..packs.clouds()).try_fold(0, |largest, cloud| {
+        let points = packs.cloud_points(cloud).map_err(|_| Error::Inconsistent)?;
+        Ok(largest.max(points))
+    })
 }
 
 // endregion: Distance seam
@@ -252,10 +380,35 @@ fn is_signaling_nan(dtype: &str, bytes: &[u8]) -> bool {
 
 // region: Scanner
 
-/// The batch half of every shape metric: owns a thread pool and the reusable
-/// node-major score tile.
+/// What a shape scan runs on: CPU threads, or one GPU's stream.
+enum ShapeExecutor {
+    Pool(fu::ThreadPool),
+    Stream(nk::Stream),
+}
+
+/// Open `scope` as a ForkUnion pool, or a GPU scope as a NumKong stream on that
+/// device of the vendor it names.
+fn open_executor(scope: ExecutionScope) -> Result<ShapeExecutor, Error> {
+    let stream = match scope {
+        ExecutionScope::CUDA(device) => nk::Capabilities::enabled_cuda(device)
+            .and_then(|capabilities| nk::Stream::new(capabilities, device)),
+        ExecutionScope::ROCm(device) => nk::Capabilities::enabled_rocm(device)
+            .and_then(|capabilities| nk::Stream::new(capabilities, device)),
+        ExecutionScope::Metal(device) => nk::Capabilities::enabled_metal(device)
+            .and_then(|capabilities| nk::Stream::new(capabilities, device)),
+        ExecutionScope::Serial | ExecutionScope::CPUs(_) => {
+            return open_pool(scope).map(ShapeExecutor::Pool)
+        }
+    };
+    stream
+        .map(ShapeExecutor::Stream)
+        .map_err(|_| Error::WrongType)
+}
+
+/// The batch half of every shape metric: owns a thread pool or a GPU stream, and the
+/// reusable node-major score tile.
 pub struct ShapeScanner<Scalar: nk::Shapes, Kind, Allocator: AllocatorLike = Global> {
-    pool: fu::ThreadPool,
+    executor: ShapeExecutor,
     tile: Matrix<Scalar::Distance, Allocator>,
     alloc: Allocator,
     kind: core::marker::PhantomData<fn() -> Kind>,
@@ -269,13 +422,13 @@ where
     Allocator: AllocatorLike + Clone,
 {
     /// A scanner over the workers `scope` names, its packs in `alloc`, uniform with
-    /// [`DotScanner::new`]. NumKong's shape kernels are CPU-only, so a GPU scope is
-    /// refused.
+    /// [`DotScanner::new`]. A GPU scope packs into unified memory instead and scores
+    /// on that device's stream.
     ///
     /// [`DotScanner::new`]: crate::search::dense::DotScanner::new
     pub fn new(scope: ExecutionScope, alloc: Allocator) -> Result<Self, Error> {
         Ok(ShapeScanner {
-            pool: open_pool(scope)?,
+            executor: open_executor(scope)?,
             tile: Matrix::empty_in(alloc.clone()),
             alloc,
             kind: core::marker::PhantomData,
@@ -344,24 +497,49 @@ where
                 .ok_or(Error::Inconsistent)?;
             clouds.push(points(query)?);
         }
-        let packed_queries =
-            nk::ShapesPackedMatrix::new_parallel_in(&clouds, self.alloc.clone(), &mut self.pool)
-                .map_err(|_| Error::Alloc)?;
-
-        for begin in (0..node_count).step_by(NODES_PER_TILE) {
-            let end = node_count.min(begin + NODES_PER_TILE);
-            clouds.clear();
-            for node in begin..end {
-                clouds.push(node_cloud(table, node)?);
+        match &mut self.executor {
+            ShapeExecutor::Pool(pool) => {
+                let packed_queries =
+                    nk::ShapesPackedMatrix::new_parallel_in(&clouds, self.alloc.clone(), pool)
+                        .map_err(|_| Error::Alloc)?;
+                for begin in (0..node_count).step_by(NODES_PER_TILE) {
+                    let end = node_count.min(begin + NODES_PER_TILE);
+                    clouds.clear();
+                    for node in begin..end {
+                        clouds.push(node_cloud(table, node)?);
+                    }
+                    let packed_nodes =
+                        nk::ShapesPackedMatrix::new_parallel_in(&clouds, self.alloc.clone(), pool)
+                            .map_err(|_| Error::Alloc)?;
+                    let rows = &mut scores.as_mut_slice()[begin * query_count..end * query_count];
+                    Kind::distances_parallel(&packed_nodes, &packed_queries, rows, pool)?;
+                }
             }
-            let packed_nodes = nk::ShapesPackedMatrix::new_parallel_in(
-                &clouds,
-                self.alloc.clone(),
-                &mut self.pool,
-            )
-            .map_err(|_| Error::Alloc)?;
-            let rows = &mut scores.as_mut_slice()[begin * query_count..end * query_count];
-            Kind::distances_parallel(&packed_nodes, &packed_queries, rows, &mut self.pool)?;
+            ShapeExecutor::Stream(stream) => {
+                // The device writes only memory it reaches, so each tile's distances land
+                // in unified memory and are copied into the tile rows.
+                let unified = nk::UnifiedAllocator::new(stream);
+                let packed_queries =
+                    nk::ShapesPackedMatrix::new_in(&clouds, unified).map_err(|_| Error::Alloc)?;
+                let mut results = Vec::new_in(unified);
+                results
+                    .try_reserve_exact(NODES_PER_TILE.min(node_count) * query_count)
+                    .map_err(|_| Error::Alloc)?;
+                for begin in (0..node_count).step_by(NODES_PER_TILE) {
+                    let end = node_count.min(begin + NODES_PER_TILE);
+                    clouds.clear();
+                    for node in begin..end {
+                        clouds.push(node_cloud(table, node)?);
+                    }
+                    let packed_nodes = nk::ShapesPackedMatrix::new_in(&clouds, unified)
+                        .map_err(|_| Error::Alloc)?;
+                    let rows = &mut scores.as_mut_slice()[begin * query_count..end * query_count];
+                    results.clear();
+                    results.resize(rows.len(), Scalar::Distance::default());
+                    Kind::distances_on(&packed_nodes, &packed_queries, &mut results, stream)?;
+                    rows.copy_from_slice(&results);
+                }
+            }
         }
         Ok(())
     }
@@ -680,8 +858,8 @@ mod tests {
     /// Four `f16` clouds of different sizes on a ring, written the way USearch
     /// writes them: a ragged `[0, 3]` column, `u64` offsets counting scalars, and
     /// 16-byte UUID keys holding the row number big-endian in their last 8 bytes.
-    /// Node 2 is the query cloud rotated a quarter turn and shifted, so both
-    /// distances score it zero; the others are other shapes of other sizes.
+    /// Node 2 is the query cloud rotated a quarter turn and shifted, so every
+    /// distance scores it zero; the others are other shapes of other sizes.
     /// `points` is the column's point axis, zero for the ragged one.
     struct Clouds {
         values: Vec<Vec<nk::f16>>,
@@ -698,12 +876,15 @@ mod tests {
         ]
     }
 
-    fn clouds() -> Clouds {
-        let rotated: Vec<[f32; 3]> = query()
+    fn rotated() -> Vec<[f32; 3]> {
+        query()
             .iter()
             .map(|&[x, y, z]| [10.0 - y, 5.0 + x, z - 2.0])
-            .collect();
-        let shapes: [Vec<[f32; 3]>; 4] = [
+            .collect()
+    }
+
+    fn shapes() -> [Vec<[f32; 3]>; 4] {
+        [
             vec![[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]],
             vec![
                 [0.0, 0.0, 0.0],
@@ -712,9 +893,24 @@ mod tests {
                 [0.0, 0.0, 2.0],
                 [1.0, 1.0, 1.0],
             ],
-            rotated,
+            rotated(),
             vec![[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [0.0, 5.0, 0.0]],
-        ];
+        ]
+    }
+
+    /// Frames of the query's own points in its order, as RMSD matches them: node 2
+    /// the rotated query again, the others the query with its second point lifted
+    /// further each time.
+    fn frames() -> [Vec<[f32; 3]>; 4] {
+        let lifted = |height: f32| {
+            let mut frame = query();
+            frame[1][1] += height;
+            frame
+        };
+        [lifted(1.0), lifted(2.0), rotated(), lifted(4.0)]
+    }
+
+    fn clouds(shapes: [Vec<[f32; 3]>; 4]) -> Clouds {
         Clouds {
             values: shapes
                 .iter()
@@ -740,8 +936,8 @@ mod tests {
     /// The same clouds in a fixed `[5, 3]` column, as a producer pads them: each short
     /// cloud runs into a tail whose first coordinate is a signaling NaN, and the zeros
     /// after it would move every distance if a reader scored them.
-    fn padded() -> Clouds {
-        let mut clouds = clouds();
+    fn padded(shapes: [Vec<[f32; 3]>; 4]) -> Clouds {
+        let mut clouds = clouds(shapes);
         clouds.points = 5;
         for cloud in &mut clouds.values {
             if cloud.len() < 5 * 3 {
@@ -793,8 +989,8 @@ mod tests {
     }
 
     /// The table a USearch monolith would be, after a save and a reopen.
-    fn table() -> GraphTable {
-        let built = GraphTable::build(&clouds(), None).unwrap();
+    fn table(shapes: [Vec<[f32; 3]>; 4]) -> GraphTable {
+        let built = GraphTable::build(&clouds(shapes), None).unwrap();
         GraphTable::from_bytes(built.as_bytes()).unwrap()
     }
 
@@ -808,7 +1004,7 @@ mod tests {
 
     #[test]
     fn ragged_clouds_round_trip_as_usearch_writes_them() {
-        let table = table();
+        let table = table(shapes());
         assert_eq!(table.value_shape(), Some(Shape::Matrix(0, 3)));
         assert_eq!(table.value(1).len(), 5 * 3 * 2);
         assert_eq!(&table.key(3)[8..], &3u64.to_be_bytes());
@@ -816,7 +1012,7 @@ mod tests {
 
     #[test]
     fn chamfer_scan_and_walk_find_the_rotated_cloud() {
-        let table = table();
+        let table = table(shapes());
         let (bytes, offsets) = (query_bytes(), [0u64, 12]);
 
         let mut scanner =
@@ -858,7 +1054,7 @@ mod tests {
 
         // Stored fixed-width, every short cloud ends at its signaling-NaN tail, so
         // the scan and the walk rank exactly as they do over the ragged column.
-        let fixed = GraphTable::build(&padded(), None).unwrap();
+        let fixed = GraphTable::build(&padded(shapes()), None).unwrap();
         let (mut fixed_matches, mut fixed_distances, mut fixed_counts) = outputs(1, 4);
         scanner
             .scan(
@@ -887,7 +1083,7 @@ mod tests {
 
     #[test]
     fn hausdorff_ranks_the_rotated_cloud_first() {
-        let table = table();
+        let table = table(shapes());
         let mut scanner =
             ShapeScannerAny::<HausdorffDistance>::new("f16", ExecutionScope::Serial, Global)
                 .unwrap();
@@ -928,8 +1124,119 @@ mod tests {
     }
 
     #[test]
+    fn rmsd_ranks_the_rotated_frame_first() {
+        let mut scanner =
+            ShapeScannerAny::<RmsdDistance>::new("f16", ExecutionScope::CPUs(2), Global).unwrap();
+        let (mut matches, mut distances, mut counts) = outputs(1, 4);
+        scanner
+            .scan(
+                &query_bytes(),
+                &[0, 12],
+                &table(frames()),
+                &mut matches,
+                &mut distances,
+                &mut counts,
+            )
+            .unwrap();
+        assert_eq!(matches.row(0).unwrap(), &[2, 0, 1, 3]);
+        let row = distances.row(0).unwrap();
+        assert!(row[0] < 1e-2, "{row:?}");
+        assert!(row.windows(2).all(|pair| pair[0] < pair[1]), "{row:?}");
+
+        // RMSD matches point i to point i, so clouds of other sizes are refused.
+        assert!(matches!(
+            scanner.scan(
+                &query_bytes(),
+                &[0, 12],
+                &table(shapes()),
+                &mut matches,
+                &mut distances,
+                &mut counts
+            ),
+            Err(Error::Inconsistent)
+        ));
+    }
+
+    /// The scan of `graph` on the GPU `scope` names must rank as the CPU scan does,
+    /// every distance within twice NumKong's `f16` bound of the CPU's, as both sit
+    /// within it of the exact one.
+    fn expect_gpu_agrees<Kind: ShapeDistanceLike>(graph: &GraphTable, scope: ExecutionScope) {
+        // The bounds count units of 2⁻²²: Chamfer's (n + m + 16) relative to the
+        // distance is the widest relative one, and RMSD's (n + 16) of n × spread²,
+        // squared, the widest absolute one, at 4-point queries, 5-point nodes and
+        // spreads under 5.
+        let unit = (-22f64).exp2();
+        let relative = 2.0 * (4.0 + 5.0 + 16.0) * unit;
+        let absolute = 2.0 * ((4.0 + 16.0) * unit * 4.0 * 25.0).sqrt();
+        let (bytes, offsets) = (query_bytes(), [0u64, 12]);
+        let (mut expected, mut expected_distances, mut expected_counts) = outputs(1, 4);
+        ShapeScannerAny::<Kind>::new("f16", ExecutionScope::Serial, Global)
+            .unwrap()
+            .scan(
+                &bytes,
+                &offsets,
+                graph,
+                &mut expected,
+                &mut expected_distances,
+                &mut expected_counts,
+            )
+            .unwrap();
+        let (mut found, mut found_distances, mut found_counts) = outputs(1, 4);
+        ShapeScannerAny::<Kind>::new("f16", scope, Global)
+            .unwrap()
+            .scan(
+                &bytes,
+                &offsets,
+                graph,
+                &mut found,
+                &mut found_distances,
+                &mut found_counts,
+            )
+            .unwrap();
+        assert_eq!(found_counts, expected_counts);
+        assert_eq!(found.row(0).unwrap(), expected.row(0).unwrap());
+        let (gpu, cpu) = (
+            found_distances.row(0).unwrap(),
+            expected_distances.row(0).unwrap(),
+        );
+        for (found, expected) in gpu.iter().zip(cpu) {
+            assert!(
+                nk::is_close(*found, *expected, absolute, relative),
+                "{gpu:?} vs {cpu:?}"
+            );
+        }
+    }
+
+    /// Every kind scans on each vendor's GPU as on CPU threads, skipping a vendor
+    /// with no device present.
+    #[test]
+    fn gpu_scan_agrees_with_cpu() {
+        for (count_devices, scope) in [
+            (
+                nk::Capabilities::count_devices_cuda as fn() -> Result<usize, nk::Error>,
+                ExecutionScope::CUDA(0),
+            ),
+            (
+                nk::Capabilities::count_devices_rocm,
+                ExecutionScope::ROCm(0),
+            ),
+            (
+                nk::Capabilities::count_devices_metal,
+                ExecutionScope::Metal(0),
+            ),
+        ] {
+            if count_devices().unwrap() == 0 {
+                continue;
+            }
+            expect_gpu_agrees::<ChamferDistance>(&table(shapes()), scope);
+            expect_gpu_agrees::<HausdorffDistance>(&table(shapes()), scope);
+            expect_gpu_agrees::<RmsdDistance>(&table(frames()), scope);
+        }
+    }
+
+    #[test]
     fn a_partial_point_or_another_dtype_is_refused() {
-        let table = table();
+        let table = table(shapes());
         let mut scanner =
             ShapeScannerAny::<ChamferDistance>::new("f16", ExecutionScope::Serial, Global).unwrap();
         let (mut matches, mut distances, mut counts) = outputs(1, 1);

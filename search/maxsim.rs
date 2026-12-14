@@ -156,8 +156,8 @@ where
     Allocator: AllocatorLike + Clone,
 {
     /// A scanner over the workers `scope` names, its packing scratch in `alloc`,
-    /// uniform with [`DotScanner::new`]. NumKong's MaxSim kernels are CPU-only,
-    /// so a GPU scope is refused.
+    /// uniform with [`DotScanner::new`]. It scans on CPU threads, so a GPU
+    /// scope is refused.
     ///
     /// [`DotScanner::new`]: crate::search::dense::DotScanner::new
     pub fn new(scope: ExecutionScope, alloc: Allocator) -> Result<Self, Error> {

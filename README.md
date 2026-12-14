@@ -32,6 +32,7 @@ Optimal search indexes are asymptotically hard to build.
 But it doesn't mean analyzing or evaluating them should be equally hard.
 This repository includes an optional [search extension](search/README.md) for scoring values and traversing graphs.
 Its algorithms and supported operations are independent of the file format.
+Which metrics it scores on CPUs and on CUDA, ROCm, and Metal GPUs is listed in its [backend table](search/README.md#backend-support).
 
 __Least Machinery__.
 A format cannot know a consumer's page size, its storage device, or whether it will scan or walk, and the layer above knows all three.
@@ -314,7 +315,7 @@ This fits bag-of-words retrieval, learned-sparse models like SPLADE, and one-hot
 Each entry is a point cloud of any size, stored as a `[0, 3]` `value` column of interleaved coordinates whose `offsets` count scalars, three per point.
 Applications choose how to align and compare the clouds, with or without point correspondence.
 
-> See `numkong::ShapesPackedMatrix::chamfers` and `numkong::ShapesPackedMatrix::hausdorffs`.
+> See `numkong::ShapesPackedMatrix::chamfers`, `numkong::ShapesPackedMatrix::hausdorffs`, and `numkong::ShapesPackedMatrix::rmsds`.
 
 ### ColBERT Late-Interaction Multi-Vector Entries
 

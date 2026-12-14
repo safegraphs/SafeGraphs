@@ -63,6 +63,12 @@ search = ["dep:numkong", "dep:stringzilla", "dep:forkunion"]
 # The `sg` command-line front end over `search/dispatch.rs`.
 cli = ["search", "dep:clap", "dep:glob"]
 
+# GPU scans on each vendor's devices, for the shapes and sequence scanners: each
+# builds both siblings' kernels for that vendor, and a build enables any subset.
+cuda = ["search", "numkong/cuda", "stringzilla/cuda"]
+rocm = ["search", "numkong/rocm", "stringzilla/rocm"]
+metal = ["search", "numkong/metal", "stringzilla/metal"]
+
 [[bin]]
 name = "sg"
 path = "cli.rs"
