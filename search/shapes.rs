@@ -4,7 +4,8 @@
 //! coordinates in `f32` or `f16`, the two scalars NumKong's `Shapes` trait packs. Its
 //! logical [`Shape`] is `Matrix(0, 3)`, a ragged point axis whose prefix sum counts
 //! scalars, three per point, exactly what USearch writes; a fixed `Matrix(points, 3)`
-//! column reads the same way. A query is another cloud of any size, and no point
+//! column reads the same way, each cloud ending at its first point whose first
+//! coordinate is a signaling NaN. A query is another cloud of any size, and no point
 //! correspondence is assumed between the two.
 //!
 //! Two distances share one generic body through the [`ShapeDistanceLike`] seam:
@@ -210,12 +211,41 @@ fn points<Scalar>(flat: &[Scalar]) -> Result<&[[Scalar; 3]], Error> {
     }
 }
 
-/// Node `node`'s cloud, read in place from the mapped value column.
+/// Node `node`'s cloud, read in place from the mapped value column. A fixed-width
+/// cloud ends at its first point whose first coordinate is a signaling NaN, the tail
+/// a producer pads a short cloud with; a ragged one is read whole.
 fn node_cloud<Scalar: Copy>(
     table: GraphTableView<'_>,
     node: usize,
 ) -> Result<&[[Scalar; 3]], Error> {
-    points(cast(table.value(node)).ok_or(Error::WrongType)?)
+    let bytes = table.value(node);
+    let cloud = points(cast(bytes).ok_or(Error::WrongType)?)?;
+    if table.value_offsets().is_some() {
+        return Ok(cloud);
+    }
+    let point_bytes = core::mem::size_of::<[Scalar; 3]>();
+    let scalar_bytes = core::mem::size_of::<Scalar>();
+    let end = bytes
+        .chunks_exact(point_bytes)
+        .position(|point| is_signaling_nan(table.value_dtype(), &point[..scalar_bytes]))
+        .unwrap_or(cloud.len());
+    Ok(&cloud[..end])
+}
+
+/// Is `bytes`, one little-endian `dtype` scalar, a signaling NaN: an all-ones
+/// exponent and a non-zero mantissa whose quiet bit is clear. A quiet NaN is data.
+fn is_signaling_nan(dtype: &str, bytes: &[u8]) -> bool {
+    match (dtype, bytes) {
+        ("f32", &[b0, b1, b2, b3]) => {
+            let bits = u32::from_le_bytes([b0, b1, b2, b3]);
+            bits & 0x7F80_0000 == 0x7F80_0000 && bits & 0x003F_FFFF != 0 && bits & 0x0040_0000 == 0
+        }
+        ("f16", &[b0, b1]) => {
+            let bits = u16::from_le_bytes([b0, b1]);
+            bits & 0x7C00 == 0x7C00 && bits & 0x01FF != 0 && bits & 0x0200 == 0
+        }
+        _ => false,
+    }
 }
 
 // endregion: Metric
@@ -652,9 +682,11 @@ mod tests {
     /// 16-byte UUID keys holding the row number big-endian in their last 8 bytes.
     /// Node 2 is the query cloud rotated a quarter turn and shifted, so both
     /// distances score it zero; the others are other shapes of other sizes.
+    /// `points` is the column's point axis, zero for the ragged one.
     struct Clouds {
         values: Vec<Vec<nk::f16>>,
         keys: Vec<[u8; 16]>,
+        points: usize,
     }
 
     fn query() -> Vec<[f32; 3]> {
@@ -701,7 +733,23 @@ mod tests {
                     key
                 })
                 .collect(),
+            points: 0,
         }
+    }
+
+    /// The same clouds in a fixed `[5, 3]` column, as a producer pads them: each short
+    /// cloud runs into a tail whose first coordinate is a signaling NaN, and the zeros
+    /// after it would move every distance if a reader scored them.
+    fn padded() -> Clouds {
+        let mut clouds = clouds();
+        clouds.points = 5;
+        for cloud in &mut clouds.values {
+            if cloud.len() < 5 * 3 {
+                cloud.push(nk::f16(0x7D00));
+                cloud.resize(5 * 3, nk::f16::from_f32(0.0));
+            }
+        }
+        clouds
     }
 
     impl GraphLike for Clouds {
@@ -715,7 +763,7 @@ mod tests {
             "f16"
         }
         fn value_shape(&self) -> Option<Shape> {
-            Some(Shape::Matrix(0, 3))
+            Some(Shape::Matrix(self.points, 3))
         }
         fn neighbors_degree(&self) -> Option<usize> {
             Some(2)
@@ -807,6 +855,34 @@ mod tests {
             .unwrap();
         assert_eq!(walked_counts, [4]);
         assert_eq!(walked.row(0).unwrap(), matches.row(0).unwrap());
+
+        // Stored fixed-width, every short cloud ends at its signaling-NaN tail, so
+        // the scan and the walk rank exactly as they do over the ragged column.
+        let fixed = GraphTable::build(&padded(), None).unwrap();
+        let (mut fixed_matches, mut fixed_distances, mut fixed_counts) = outputs(1, 4);
+        scanner
+            .scan(
+                &bytes,
+                &offsets,
+                &fixed,
+                &mut fixed_matches,
+                &mut fixed_distances,
+                &mut fixed_counts,
+            )
+            .unwrap();
+        assert_eq!(fixed_matches.row(0), matches.row(0));
+        assert_eq!(fixed_distances.row(0), distances.row(0));
+        searcher
+            .search(
+                &bytes,
+                &offsets,
+                &fixed,
+                &mut walked,
+                &mut walked_distances,
+                &mut walked_counts,
+            )
+            .unwrap();
+        assert_eq!(walked.row(0), matches.row(0));
     }
 
     #[test]
@@ -829,6 +905,26 @@ mod tests {
         assert_eq!(matches.row(0).unwrap()[0], 2);
         let row = distances.row(0).unwrap();
         assert!(row[0] < 1e-2 && row[0] < row[1], "{row:?}");
+    }
+
+    /// Only a signaling NaN ends a cloud: a quiet NaN, an infinity, and a number are
+    /// data, in both shipped dtypes.
+    #[test]
+    fn only_a_signaling_nan_marks_the_tail() {
+        for (dtype, bits, tail) in [
+            ("f32", 0x7FA0_0000u32, true),
+            ("f32", 0x7FC0_0000, false),
+            ("f32", 0x7F80_0000, false),
+            ("f32", 1.5f32.to_bits(), false),
+            ("f16", 0x7D00, true),
+            ("f16", 0x7E00, false),
+            ("f16", 0x7C00, false),
+            ("f16", u32::from(nk::f16::from_f32(1.5).0), false),
+        ] {
+            let width = if dtype == "f32" { 4 } else { 2 };
+            let bytes = &bits.to_le_bytes()[..width];
+            assert_eq!(is_signaling_nan(dtype, bytes), tail, "{dtype} {bits:#x}");
+        }
     }
 
     #[test]
